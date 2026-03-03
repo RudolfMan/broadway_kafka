@@ -494,6 +494,7 @@ defmodule BroadwayKafka.Producer do
 
   @impl Producer
   def prepare_for_start(_module, opts) do
+    dbg("HELLO FROM BW_K")
     broadway_name = opts[:name]
 
     producers_concurrency = opts[:producer][:concurrency]

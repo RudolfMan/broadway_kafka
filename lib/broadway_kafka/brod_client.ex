@@ -2,6 +2,10 @@ defmodule BroadwayKafka.BrodClient do
   @moduledoc false
 
   require Logger
+  require Record
+
+  Record.defrecord(:brod_received_assignment,
+                   Record.extract(:brod_received_assignment, from_lib: "brod/include/brod.hrl"))
 
   @behaviour BroadwayKafka.KafkaClient
 
@@ -54,8 +58,9 @@ defmodule BroadwayKafka.BrodClient do
   @impl true
   def init(opts) do
     with {:ok, hosts} <- validate(opts, :hosts, required: true),
-         {:ok, group_id} <- validate(opts, :group_id, required: true),
+         {:ok, group_id} <- validate(opts, :group_id, required: false),
          {:ok, topics} <- validate(opts, :topics, required: true),
+         {:ok, partitions} <- validate(opts, :partitions, required: false),
          {:ok, receive_interval} <-
            validate(opts, :receive_interval, default: @default_receive_interval),
          {:ok, reconnect_timeout} <-
@@ -71,36 +76,85 @@ defmodule BroadwayKafka.BrodClient do
          {:ok, group_config} <- validate_group_config(opts),
          {:ok, fetch_config} <- validate_fetch_config(opts),
          {:ok, client_config} <- validate_client_config(opts) do
-      config = %{
-        hosts: parse_hosts(hosts),
-        group_id: group_id,
-        topics: topics,
-        receive_interval: receive_interval,
-        reconnect_timeout: reconnect_timeout,
-        offset_commit_on_ack: offset_commit_on_ack,
-        offset_reset_policy: offset_reset_policy,
-        begin_offset: begin_offset,
-        group_config: [{:offset_commit_policy, @offset_commit_policy} | group_config],
-        fetch_config: Map.new(fetch_config),
-        client_config: client_config,
-        shared_client: shared_client,
-        shared_client_id: build_shared_client_id(opts)
-      }
 
-      {:ok, shared_client_child_spec(config), config}
+      # Validate that either group_id or partitions is provided
+      cond do
+        partitions != nil and group_id == nil ->
+          :ok
+        group_id != nil and partitions == nil ->
+          :ok
+        partitions != nil and group_id != nil ->
+          {:error, "cannot specify both :group_id and :partitions - choose one"}
+        true ->
+          {:error, "must specify either :group_id (for consumer group) or :partitions (for manual assignment)"}
+      end
+      |> case do
+        :ok ->
+          config = %{
+            hosts: parse_hosts(hosts),
+            group_id: group_id,
+            topics: topics,
+            partitions: partitions,
+            receive_interval: receive_interval,
+            reconnect_timeout: reconnect_timeout,
+            offset_commit_on_ack: offset_commit_on_ack,
+            offset_reset_policy: offset_reset_policy,
+            begin_offset: begin_offset,
+            group_config: [{:offset_commit_policy, @offset_commit_policy} | group_config],
+            fetch_config: Map.new(fetch_config),
+            client_config: client_config,
+            shared_client: shared_client,
+            shared_client_id: build_shared_client_id(opts)
+          }
+
+          {:ok, shared_client_child_spec(config), config}
+
+        {:error, _} = error ->
+          error
+      end
     end
   end
 
   @impl true
   def setup(stage_pid, client_id, callback_module, config) do
-    with :ok <- do_start_brod_client(config.hosts, client_id, config.client_config),
-         {:ok, group_coordinator} <-
-           start_link_group_coordinator(stage_pid, client_id, callback_module, config) do
+    with :ok <- do_start_brod_client(config.hosts, client_id, config.client_config) do
       Process.monitor(client_id)
-      ref = Process.monitor(group_coordinator)
-      Process.unlink(group_coordinator)
-      {:ok, group_coordinator, ref}
+
+      if config.partitions do
+        # Manual partition assignment - skip consumer group coordinator
+        send_manual_assignments(stage_pid, config)
+        {:ok, nil, nil}
+      else
+        # Consumer group mode - start group coordinator
+        case start_link_group_coordinator(stage_pid, client_id, callback_module, config) do
+          {:ok, group_coordinator} ->
+            ref = Process.monitor(group_coordinator)
+            Process.unlink(group_coordinator)
+            {:ok, group_coordinator, ref}
+
+          error ->
+            error
+        end
+      end
     end
+  end
+
+  defp send_manual_assignments(stage_pid, config) do
+    # Create manual assignments for specified partitions
+    # Generation ID is set to 0 for manual assignments
+    assignments =
+      for topic <- config.topics,
+          partition <- config.partitions do
+        # Create a brod_received_assignment record
+        brod_received_assignment(
+          topic: topic,
+          partition: partition,
+          begin_offset: :undefined
+        )
+      end
+
+    # Send assignments directly to the producer
+    send(stage_pid, {:put_assignments, 0, assignments})
   end
 
   @impl true
@@ -241,8 +295,19 @@ defmodule BroadwayKafka.BrodClient do
     end
   end
 
+  defp validate_option(:group_id, nil), do: {:ok, nil}
   defp validate_option(:group_id, value) when not is_binary(value) or value == "",
     do: validation_error(:group_id, "a non empty string", value)
+  defp validate_option(:group_id, value), do: {:ok, value}
+
+  defp validate_option(:partitions, nil), do: {:ok, nil}
+  defp validate_option(:partitions, value) do
+    if is_list(value) && Enum.all?(value, &is_integer/1) && Enum.all?(value, &(&1 >= 0)) do
+      {:ok, value}
+    else
+      validation_error(:partitions, "a list of non-negative integers", value)
+    end
+  end
 
   defp validate_option(:topics, value) do
     if is_list(value) && Enum.all?(value, &is_binary/1) do
